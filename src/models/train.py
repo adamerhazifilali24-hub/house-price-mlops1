@@ -1,181 +1,144 @@
-"""
-Model training module.
-
-Responsibility: Train a model on the prepared features, evaluate it,
-log everything to MLflow, and save the model artifact locally.
-
-This script is the boundary between Data Science and ML Engineering.
-The Data Science part is: choosing an algorithm and evaluating metrics.
-The ML Engineering part is: MLflow logging, model registry, artifact saving.
-
-Usage:
-    python src/models/train.py
-"""
-import logging
-from pathlib import Path
 import json
+from pathlib import Path
+
 import joblib
 import mlflow
 import mlflow.sklearn
-import numpy as np
 import pandas as pd
 import yaml
+
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.linear_model import LinearRegression
 from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
 from sklearn.model_selection import train_test_split
 
-# -------- Logging --------
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s | %(levelname)-8s | %(name)s | %(message)s",
-    datefmt="%Y-%m-%d %H:%M:%S",
-)
-logger = logging.getLogger("models.train")
 
-
-def load_params(params_path: str = "params.yaml") -> dict:
-    with open(params_path, "r") as f:
+# -------- Chargement des paramètres --------
+def load_params(params_path="params.yaml"):
+    with open(params_path, encoding="utf-8") as f:
         return yaml.safe_load(f)
 
-# -------- Model factory --------
-def get_model(params: dict):
-    """
-    Instantiate a model from the params.yaml configuration.
 
-    The factory pattern here means adding a new algorithm only requires:
-    1. Adding it to params.yaml
-    2. Adding one elif branch here
-    No other code changes needed. This is the Open/Closed principle applied
-    to ML pipelines.
-    """
-    model_name = params["train"]["model"]
-    random_state = params["train"]["random_state"]
+# -------- Création du modèle --------
+def get_model(params):
+    train = params["train"]
 
-    if model_name == "linear_regression":
-        logger.info("Instantiating: LinearRegression")
+    if train["model"] == "random_forest":
+        return RandomForestRegressor(
+            random_state=train["random_state"],
+            **train["random_forest"]
+        )
+
+    if train["model"] == "linear_regression":
         return LinearRegression()
 
-    elif model_name == "random_forest":
-        rf_params = params["train"]["random_forest"]
-        logger.info(
-            f"Instantiating: RandomForestRegressor "
-            f"(n_estimators={rf_params['n_estimators']}, "
-            f"max_depth={rf_params['max_depth']})"
-        )
-        return RandomForestRegressor(
-            n_estimators=rf_params["n_estimators"],
-            max_depth=rf_params["max_depth"],
-            min_samples_split=rf_params["min_samples_split"],
-            random_state=random_state,
-        )
+    raise ValueError("Modèle inconnu dans params.yaml")
 
-    else:
-        raise ValueError(
-            f"Unknown model '{model_name}' in params.yaml. "
-            f"Supported: 'linear_regression', 'random_forest'"
-        )
 
-# -------- Evaluation ---------
-def evaluate_model(model, X_test: pd.DataFrame, y_test: pd.Series) -> dict:
-    """
-    Compute regression metrics on the test set.
+# -------- Évaluation du modèle --------
+def evaluate_model(model, X_test, y_test):
+    predictions = model.predict(X_test)
 
-    MAE  — Mean Absolute Error: average dollar error. Easy to explain.
-    RMSE — Root Mean Squared Error: penalizes large errors more than MAE.
-    R²   — Coefficient of determination: proportion of variance explained
-           by the model. 1.0 = perfect, 0.0 = no better than predicting
-           the mean, negative = worse than predicting the mean.
-    """
-    y_pred = model.predict(X_test)
-    mae = mean_absolute_error(y_test, y_pred)
-    rmse = np.sqrt(mean_squared_error(y_test, y_pred))
-    r2 = r2_score(y_test, y_pred)
+    return {
+        "mae": float(mean_absolute_error(y_test, predictions)),
+        "rmse": float(mean_squared_error(y_test, predictions) ** 0.5),
+        "r2": float(r2_score(y_test, predictions))
+    }
 
-    metrics = {"mae": mae, "rmse": rmse, "r2": r2}
-    logger.info(
-        f"Evaluation results → "
-        f"MAE: ${mae:,.0f} | RMSE: ${rmse:,.0f} | R²: {r2:.4f}"
-    )
-    return metrics
 
-def save_metrics(metrics: dict, output_path: str = "metrics.json") -> None:
-    """
-    Save evaluation metrics to a JSON file for DVC metrics tracking.
-
-    Why a separate JSON file?
-    DVC can read this file and show metric diffs between commits:
-        dvc metrics diff HEAD~1
-        > mae: 45230 → 42100 (-3130)
-        > r2:  0.82  → 0.85  (+0.03)
-
-    This gives you a Git-native way to compare model performance
-    across experiments without opening the MLflow UI.
-    """
-    with open(output_path, "w") as f:
+# -------- Sauvegarde des métriques pour DVC --------
+def save_metrics(metrics, output_path="metrics.json"):
+    with open(output_path, "w", encoding="utf-8") as f:
         json.dump(
-            {k: round(float(v), 4) for k, v in metrics.items()},
+            {k: round(v, 4) for k, v in metrics.items()},
             f,
-            indent=2,
+            indent=2
         )
-    logger.info(f"Saved metrics → {output_path}")
-
-# --------- MLflow logging ---------
 
 
-
-# --------- Pipeline entry point ---------
+# -------- Fonction principale --------
 def main():
+
+    # 1. Configuration de MLflow
     params = load_params()
+    train = params["train"]
 
-    # Paths from config
-    features_path = "data/processed/features.csv"
-    model_artifact_path = params["model"]["artifact_path"]
-    target_col = params["features"]["target"]
+    mlflow.set_tracking_uri("http://127.0.0.1:5000")
+    mlflow.set_experiment(params["model"]["experiment_name"])
 
-    # Ensure model output directory exists
-    Path(model_artifact_path).parent.mkdir(parents=True, exist_ok=True)
+    # 2. Chargement des données
+    df = pd.read_csv(params["data"]["features_path"])
 
-    # -------- Load features --------
-    logger.info(f"Loading features from {features_path}")
-    df = pd.read_csv(features_path)
-    logger.info(f"Dataset shape: {df.shape}")
+    target = params["features"]["target"]
 
-    X = df.drop(columns=[target_col])
-    y = df[target_col]
+    X = df.drop(columns=[target])
+    y = df[target]
 
-    # --------- Train/test split ---------
-    # random_state makes the split reproducible. The same random_state
-    # always produces the same split, which is essential for fair model
-    # comparison across experiments.
+    # 3. Séparation Train / Test
     X_train, X_test, y_train, y_test = train_test_split(
         X, y,
         test_size=params["data"]["test_size"],
-        random_state=params["train"]["random_state"],
-    )
-    logger.info(
-        f"Split: {len(X_train)} train rows | {len(X_test)} test rows"
+        random_state=train["random_state"]
     )
 
-    # --------- Train ---------
+    # 4. Création du modèle
     model = get_model(params)
-    logger.info("Training model...")
-    model.fit(X_train, y_train)
-    logger.info("Training complete.")
 
-    # --------- Evaluate ----------
-    metrics = evaluate_model(model, X_test, y_test)
+    run_name = train["model"]
 
-    # --------- Log to MLflow ---------
+    if run_name == "random_forest":
+        run_name = f"random_forest_{model.n_estimators}"
 
-    # --------- Save model artifact locally ----------
-    # We save a local copy in addition to the MLflow artifact store.
-    # DVC will version this file. The inference API loads from this path.
-    joblib.dump(model, model_artifact_path)
-    logger.info(f"Saved model artifact → {model_artifact_path}")
-    # Save metrics for DVC tracking
-    save_metrics(metrics)
-    logger.info("Training pipeline complete.")
+    # 5. Création du Run MLflow
+    with mlflow.start_run(run_name=run_name) as run:
+
+        # Enregistrement des paramètres
+        mlflow.log_param("model_type", train["model"])
+        mlflow.log_param("test_size", params["data"]["test_size"])
+        mlflow.log_param("random_state", train["random_state"])
+
+        if train["model"] == "random_forest":
+            mlflow.log_params(train["random_forest"])
+
+        # Sauvegarde du fichier de configuration
+        mlflow.log_artifact("params.yaml")
+
+        # 6. Entraînement
+        model.fit(X_train, y_train)
+
+        # 7. Évaluation
+        metrics = evaluate_model(model, X_test, y_test)
+
+        # 8. Enregistrement des métriques dans MLflow
+        for name, value in metrics.items():
+            mlflow.log_metric(name, value)
+            print(f"{name} = {value:.4f}")
+
+        # 9. Sauvegarde du modèle dans MLflow
+        trusted_types = []
+
+        if train["model"] == "random_forest":
+            trusted_types = ["sklearn.tree._tree.Tree"]
+
+        mlflow.sklearn.log_model(
+            model,
+            name="model",
+            input_example=X_train.head(2),
+            serialization_format="skops",
+            skops_trusted_types=trusted_types
+        )
+
+        # 10. Sauvegarde locale pour DVC
+        model_path = Path(params["model"]["artifact_path"])
+
+        model_path.parent.mkdir(parents=True, exist_ok=True)
+
+        joblib.dump(model, model_path)
+
+        save_metrics(metrics)
+
+        print("Run :", run_name)
+        print("Run ID :", run.info.run_id)
 
 
 if __name__ == "__main__":

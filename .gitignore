@@ -55,4 +55,8 @@ reports/*.json
 # -------- Logs --------
 *.log
 logs/
+# MLflow
+mlartifacts/
+mlruns/
+mlflow*.db*
 
